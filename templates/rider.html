@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NearMiss: rider app</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head><body>
+<header><h1>NearMiss <span class="mute">rider</span></h1><a href="/">Dashboard</a></header>
+<main>
+<div class="card">
+ <label class="mute">I am travelling as a</label><br>
+ <select id="mode"><option value="two_wheeler">Two-wheeler rider</option><option value="pedestrian">Pedestrian</option></select>
+ <button id="start" class="primary big">Start sensing</button>
+ <p class="mute" id="status">Idle. Mount your phone securely and do not touch it while riding.</p>
+ <div class="stats">
+  <div class="card stat"><b id="acc">0.0</b><span>accel m/s&sup2;</span></div>
+  <div class="card stat"><b id="spd">0.0</b><span>speed m/s</span></div>
+  <div class="card stat"><b id="cnt">0</b><span>near-misses sent</span></div>
+ </div>
+</div>
+<div class="card"><h2>Demo helper</h2>
+ <p class="mute">Phone sensors need HTTPS on most phones. On a laptop, use this button to send a synthetic near-miss through the same API.</p>
+ <button id="sim">Simulate a near-miss here</button></div>
+<div class="card"><h2>Log</h2><pre id="log">Nothing yet.</pre></div>
+<div class="card mute">Privacy: only one anonymous point is sent per near-miss (coordinates rounded to about 11 m, no device ID, no route history). Nothing is sent while you ride normally.</div>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+let cfg = null, running = false, sent = 0;
+const fixes = [];                 // {t, lat, lon, speed}
+let grav = [0, 0, 0], above = null, pending = null, lastTrigger = 0, current = 0;
+
+const log = (m) => { const p = $('log'); p.textContent = (new Date().toLocaleTimeString() + '  ' + m + '\n') + (p.textContent === 'Nothing yet.' ? '' : p.textContent); };
+const mode = () => $('mode').value;
+const toRad = (d) => d * Math.PI / 180;
+function dist(a, b) {
+  const R = 6371000, dLat = toRad(b.lat - a.lat), dLon = toRad(b.lon - a.lon);
+  const x = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(x));
+}
+
+// Mirrors nearmiss/detector.py. The server re-checks everything, so this only saves traffic.
+function worthSending(m, peak, before, drop, yaw) {
+  const t = cfg.modes[m];
+  return before >= t.min_speed && peak >= t.min_peak_accel && (drop >= t.min_speed_drop || yaw >= cfg.swerve_yaw_deg_s);
+}
+
+async function send(payload) {
+  const r = await fetch('/api/events', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
+  const j = await r.json();
+  if (j.accepted) { sent++; $('cnt').textContent = sent; log('Near-miss recorded, severity ' + j.severity); }
+  else log('Not recorded: ' + (j.reason || j.error));
+}
+
+function onFix(pos) {
+  const c = pos.coords, t = Date.now(), prev = fixes[fixes.length - 1];
+  let speed = c.speed;
+  if ((speed === null || Number.isNaN(speed)) && prev) speed = dist(prev, {lat: c.latitude, lon: c.longitude}) / Math.max((t - prev.t) / 1000, 0.5);
+  fixes.push({t, lat: c.latitude, lon: c.longitude, speed: speed || 0});
+  while (fixes.length && t - fixes[0].t > 10000) fixes.shift();
+  $('spd').textContent = (speed || 0).toFixed(1);
+  $('status').textContent = 'Sensing. Normal riding sends nothing.';
+}
+
+function finalize(p) {
+  const near = fixes.filter(f => f.t >= p.t0 - 4000 && f.t <= p.t0 + 300);
+  const after = fixes.filter(f => f.t >= p.t0 + 1500);
+  const fix = near[near.length - 1] || fixes[fixes.length - 1];
+  if (!fix) { log('Trigger ignored: no GPS fix yet'); return; }
+  const before = Math.max(0, ...near.map(f => f.speed));
+  const now = (after.length ? after[after.length - 1] : fixes[fixes.length - 1]).speed;
+  const drop = Math.max(0, before - now);
+  if (!worthSending(mode(), p.peak, before, drop, p.yaw)) { log('Spike ignored (not a brake or swerve while moving)'); return; }
+  send({mode: mode(), lat: fix.lat, lon: fix.lon, peak_accel: p.peak, speed_before: before, speed_drop: drop, yaw_rate: p.yaw});
+}
+
+function onMotion(e) {
+  const now = Date.now();
+  let a = e.acceleration;
+  if (!a || a.x === null) {            // fall back: strip gravity with a low-pass filter
+    const g = e.accelerationIncludingGravity; if (!g) return;
+    grav = grav.map((v, i) => 0.9 * v + 0.1 * [g.x, g.y, g.z][i]);
+    a = {x: g.x - grav[0], y: g.y - grav[1], z: g.z - grav[2]};
+  }
+  const m = Math.hypot(a.x || 0, a.y || 0, a.z || 0);
+  const rr = e.rotationRate, yaw = rr ? Math.hypot(rr.alpha || 0, rr.beta || 0, rr.gamma || 0) : 0;
+  $('acc').textContent = m.toFixed(1);
+  if (pending) {
+    pending.peak = Math.max(pending.peak, m); pending.yaw = Math.max(pending.yaw, yaw);
+    if (now - pending.t0 >= 2500) { const p = pending; pending = null; finalize(p); }
+    return;
+  }
+  const thr = cfg.modes[mode()].min_peak_accel;
+  if (m >= thr) {
+    above = above || now;
+    if (now - above >= 150 && now - lastTrigger > cfg.cooldown_s * 1000) {   // sustained, not a single bump
+      pending = {t0: now, peak: m, yaw}; lastTrigger = now; above = null;
+    }
+  } else above = null;
+}
+
+$('start').onclick = async () => {
+  if (running) return;
+  try {
+    if (typeof DeviceMotionEvent !== 'undefined' && DeviceMotionEvent.requestPermission) {
+      if (await DeviceMotionEvent.requestPermission() !== 'granted') throw new Error('Motion permission denied');
+    }
+    if (!window.isSecureContext) log('Not HTTPS: motion sensors may be blocked. Use the demo helper or an HTTPS tunnel.');
+    navigator.geolocation.watchPosition(onFix, (er) => { $('status').textContent = 'GPS: ' + er.message; }, {enableHighAccuracy: true, maximumAge: 0});
+    window.addEventListener('devicemotion', onMotion);
+    running = true; $('start').textContent = 'Sensing...'; $('start').disabled = true;
+    $('status').textContent = 'Waiting for GPS fix...';
+  } catch (err) { $('status').textContent = err.message; }
+};
+
+$('sim').onclick = () => {
+  const f = fixes[fixes.length - 1];
+  const c = cfg.center, jitter = () => (Math.random() - 0.5) * 0.0004;
+  const ped = mode() === 'pedestrian';
+  send({mode: mode(), lat: f ? f.lat : c[0] + 0.006 + jitter(), lon: f ? f.lon : c[1] - 0.010 + jitter(),
+        peak_accel: ped ? 4.4 : 7.2, speed_before: ped ? 1.6 : 9, speed_drop: ped ? 1.4 : 5.5, yaw_rate: 0});
+};
+
+fetch('/api/config').then(r => r.json()).then(j => { cfg = j; });
+</script></body></html>

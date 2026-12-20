@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NearMiss: city dashboard</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head><body>
+<header><h1>NearMiss <span class="mute">fix the junction before the crash</span></h1>
+<div><select id="days"><option value="7">Last 7 days</option><option value="30" selected>Last 30 days</option><option value="60">Last 60 days</option></select>
+<a href="/rider" style="margin-left:10px">Rider app</a></div></header>
+<main>
+<div class="banner" id="banner"></div>
+<div class="stats">
+ <div class="card stat"><b id="s-events">-</b><span>near-misses</span></div>
+ <div class="card stat"><b id="s-live">-</b><span>live from phones</span></div>
+ <div class="card stat"><b id="s-top">-</b><span>top hotspot share</span></div>
+ <div class="card stat"><b id="s-iv">-</b><span>interventions tracked</span></div>
+</div>
+<div class="grid">
+ <div><div id="map"></div></div>
+ <div>
+  <div class="card"><h2>Top 5 dangerous spots</h2><div id="top5"></div></div>
+  <div class="card"><h2>Did the fix work?</h2><div id="impact" class="mute">No interventions yet.</div></div>
+ </div>
+</div>
+<p class="mute">Tap a circle on the map to log an intervention there. Impact is the near-miss rate per day in that ~55 m cell, before vs after.</p>
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet.heat/0.2.0/leaflet-heat.js"></script>
+<script>
+const TYPES = {{ types|tojson }};
+const $ = (id) => document.getElementById(id);
+const map = L.map('map');
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom: 19, attribution: '&copy; OpenStreetMap contributors'}).addTo(map);
+let heat = null, circles = [], fitted = false;
+
+function el(tag, text, cls) { const e = document.createElement(tag); if (text !== undefined) e.textContent = text; if (cls) e.className = cls; return e; }
+
+function popup(s) {
+  const box = el('div');
+  box.append(el('b', `Hotspot #${s.rank}`), el('div', `${s.events} near-misses, risk score ${s.score}`),
+             el('div', `${s.two_wheeler} two-wheeler, ${s.pedestrian} pedestrian. Peak ${s.peak_hour}`));
+  const sel = el('select'); TYPES.forEach(t => sel.append(new Option(t, t)));
+  const btn = el('button', 'Log intervention', 'primary');
+  btn.onclick = async () => {
+    btn.disabled = true;
+    await fetch('/api/interventions', {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({cell: s.id, type: sel.value})});
+    load();
+  };
+  box.append(el('div', ' '), sel, btn);
+  return box;
+}
+
+async function load() {
+  const days = $('days').value;
+  const [h, pts, ivs] = await Promise.all([
+    fetch('/api/hotspots?days=' + days).then(r => r.json()),
+    fetch('/api/heat?days=' + days).then(r => r.json()),
+    fetch('/api/interventions').then(r => r.json())]);
+
+  $('banner').textContent = h.simulated_events > 0
+    ? `Demo mode: ${h.simulated_events} of ${h.total_events} events are SIMULATED seed data. ${h.live_events} came from live phone sensors.`
+    : `All ${h.live_events} events came from live phone sensors.`;
+  $('s-events').textContent = h.total_events;
+  $('s-live').textContent = h.live_events;
+  $('s-iv').textContent = ivs.length;
+  const top5 = h.hotspots.slice(0, 5);
+  const topEvents = top5.reduce((a, s) => a + s.events, 0);
+  $('s-top').textContent = h.total_events ? Math.round(100 * topEvents / h.total_events) + '%' : '-';
+
+  if (heat) map.removeLayer(heat);
+  heat = L.heatLayer(pts.map(p => [p[0], p[1], p[2] / 3]), {radius: 22, blur: 18, maxZoom: 16}).addTo(map);
+  circles.forEach(c => map.removeLayer(c)); circles = [];
+  const maxScore = Math.max(1, ...h.hotspots.map(s => s.score));
+  h.hotspots.forEach(s => {
+    const c = L.circle([s.lat, s.lon], {radius: 35 + 40 * s.score / maxScore, color: '#e4572e', weight: 2, fillOpacity: 0.1});
+    c.bindPopup(() => popup(s)).addTo(map); circles.push(c);
+  });
+  if (!fitted && h.hotspots.length) {
+    map.fitBounds(L.latLngBounds(h.hotspots.map(s => [s.lat, s.lon])).pad(0.3)); fitted = true;
+  } else if (!fitted) { map.setView([20.2961, 85.8245], 13); fitted = true; }
+
+  const t = $('top5'); t.replaceChildren();
+  top5.forEach(s => {
+    const row = el('div', undefined, 'row'); const l = el('div');
+    l.append(el('b', `#${s.rank}  ${s.lat.toFixed(4)}, ${s.lon.toFixed(4)}`), el('div', `${s.events} near-misses, peak ${s.peak_hour}`, 'mute'));
+    row.append(l, el('b', s.score)); row.onclick = () => map.setView([s.lat, s.lon], 17); t.append(row);
+  });
+  if (!top5.length) t.append(el('div', 'No events in this window.', 'mute'));
+
+  const im = $('impact'); im.replaceChildren();
+  ivs.forEach(iv => {
+    const row = el('div', undefined, 'row'); const l = el('div');
+    const name = el('b', iv.type); if (iv.simulated) name.append(el('span', 'simulated', 'tag'));
+    l.append(name, el('div', `Logged ${iv.date}`, 'mute'));
+    const r = el('div'); r.style.textAlign = 'right';
+    if (iv.impact.status === 'ok') {
+      const pct = iv.impact.change_pct;
+      r.append(el('div', `${iv.impact.before_per_day} to ${iv.impact.after_per_day} per day`),
+               el('b', pct === null ? 'n/a' : (pct > 0 ? '+' : '') + pct + '%', pct !== null && pct < 0 ? 'down' : ''));
+    } else r.append(el('div', 'Too early to measure', 'mute'));
+    row.append(l, r); im.append(row);
+  });
+  if (!ivs.length) im.textContent = 'No interventions yet.';
+}
+$('days').onchange = load; load();
+</script></body></html>
