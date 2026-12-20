@@ -4,6 +4,9 @@
 
 Hackathon theme: **Theme 02, Protecting Two-Wheeler Riders and Pedestrians** (Road Safety Hackathon, IIT Madras CoERS).
 
+**Live demo:** https://nearmiss-we8r.onrender.com
+(free server: the first load after inactivity can take about a minute to wake). Phone page: https://nearmiss-we8r.onrender.com/rider
+
 > **Honesty note.** The sensor detection and the API are real and live. The heatmap on first launch is filled with **simulated seed data** (every record has `source: "seed"`, and the dashboard shows a banner with the live-vs-simulated split). The detection thresholds are sensible starting values, not yet calibrated on real rides.
 
 ## The problem
@@ -46,6 +49,17 @@ Phone motion sensors need **HTTPS**. Expose your laptop with a tunnel, e.g. `ngr
 | GET | `/api/heat?days=30` | Points for the heatmap |
 | POST / GET | `/api/interventions` | Log a fix / list fixes with before-after impact |
 | GET | `/api/config`, `/health` | Thresholds, status |
+
+## Deployment (Render + MongoDB Atlas)
+The app is one Flask service that serves both the API and the two web pages, so there is a single deployment.
+1. Create a free MongoDB Atlas cluster, add a database user, and allow network access (`0.0.0.0/0` for a demo, since Render's free IPs change).
+2. Push the repo to GitHub. On Render create a **Web Service** from the repo:
+   - Build command: `pip install -r requirements.txt`
+   - Start command: `gunicorn "app:create_app()" --bind 0.0.0.0:$PORT --workers 1 --threads 4`
+3. Add the environment variable `MONGO_URI` (your Atlas connection string; never commit it).
+4. Open `/health`. It must show `"store":"mongodb"`. On first start the empty database is filled with the labelled simulated seed data.
+
+Every push to `main` redeploys automatically. The live URL is HTTPS, so phone motion sensors work without a tunnel.
 
 ## Project layout
 ```
